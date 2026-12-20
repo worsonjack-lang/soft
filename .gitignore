@@ -1,0 +1,12 @@
+.DS_Store
+Build/
+Dist/
+TestRecords/
+Audit/
+backups/
+REPORT.md
+*.app/
+*.log
+.env*
+*.p12
+*.mobileprovision
