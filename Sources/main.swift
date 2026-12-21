@@ -346,38 +346,66 @@ struct ContentView: View {
                 Spacer().frame(height: 21)
 
                 HStack(spacing: 12) {
-                    Button(action: {
-                        if model.phase == .success && !model.isWorking {
-                            model.openChatGPT()
-                        } else if !model.isWorking {
-                            Task { await model.connect() }
-                        }
-                    }) {
-                        HStack(spacing: 8) {
-                            if model.isWorking {
-                                Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold))
-                                Text("正在连接…")
-                            } else if model.phase == .success {
-                                Image(systemName: "arrow.up.forward.app.fill")
-                                Text("返回 ChatGPT")
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                Text("重新连接")
+                    if model.showsWakeRecoveryActions {
+                        Button(action: { model.retryShowWindow() }) {
+                            HStack(spacing: 8) {
+                                if model.manualActionInProgress {
+                                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold))
+                                    Text("正在处理…")
+                                } else {
+                                    Image(systemName: "arrow.up.forward.app.fill")
+                                    Text("重新显示窗口")
+                                }
                             }
                         }
-                    }
-                    .buttonStyle(PrimaryButtonStyle(tint: Color.linkMint))
-                    .disabled(model.isWorking)
-                    .opacity(model.isWorking ? 0.72 : 1)
+                        .buttonStyle(PrimaryButtonStyle(tint: Color.linkMint))
+                        .disabled(model.manualActionInProgress || model.isWorking)
+                        .opacity((model.manualActionInProgress || model.isWorking) ? 0.72 : 1)
 
-                    Button(action: { model.openWeb() }) {
-                        HStack(spacing: 7) {
-                            Image(systemName: "globe.asia.australia.fill")
-                            Text("打开网页版")
+                        Button(action: { model.exitDirectly() }) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "power")
+                                Text("直接退出")
+                            }
                         }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .frame(width: 148)
+                        .disabled(model.manualActionInProgress || model.isWorking)
+                        .opacity((model.manualActionInProgress || model.isWorking) ? 0.66 : 1)
+                    } else {
+                        Button(action: {
+                            if model.phase == .success && !model.isWorking {
+                                model.openChatGPT()
+                            } else if !model.isWorking {
+                                Task { await model.connect() }
+                            }
+                        }) {
+                            HStack(spacing: 8) {
+                                if model.isWorking {
+                                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold))
+                                    Text("正在连接…")
+                                } else if model.phase == .success {
+                                    Image(systemName: "arrow.up.forward.app.fill")
+                                    Text("返回 ChatGPT")
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                    Text("重新连接")
+                                }
+                            }
+                        }
+                        .buttonStyle(PrimaryButtonStyle(tint: Color.linkMint))
+                        .disabled(model.isWorking)
+                        .opacity(model.isWorking ? 0.72 : 1)
+
+                        Button(action: { model.openWeb() }) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "globe.asia.australia.fill")
+                                Text("打开网页版")
+                            }
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .frame(width: 148)
                     }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .frame(width: 148)
                 }
 
                 Spacer().frame(height: 17)

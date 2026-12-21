@@ -16,8 +16,8 @@ if [[ -n "${CODEXLINK_BUILD_OUTPUT:-}" ]]; then
 else
     OUTPUT_APP="$DEFAULT_BUILD_OUTPUT"
 fi
-mkdir -p "$PROJECT_ROOT/Build" "$(dirname "$OUTPUT_APP")" "$PROJECT_ROOT/TestRecords"
-LOG="$PROJECT_ROOT/TestRecords/build.log"
+mkdir -p "$PROJECT_ROOT/Build" "$(dirname "$OUTPUT_APP")" "$RECORDS"
+LOG="$RECORDS/build.log"
 : > "$LOG"
 exec > >(tee -a "$LOG") 2>&1
 
@@ -33,7 +33,7 @@ plutil -lint "$OUTPUT_APP/Contents/Info.plist"
 
 swiftc -parse-as-library -O -whole-module-optimization \
     -target arm64-apple-macosx13.0 \
-    -framework AppKit -framework SwiftUI -framework SystemConfiguration \
+    -framework AppKit -framework SwiftUI -framework SystemConfiguration -framework Carbon \
     "$PROJECT_ROOT"/Sources/*.swift \
     -o "$OUTPUT_APP/Contents/MacOS/$EXECUTABLE_NAME"
 

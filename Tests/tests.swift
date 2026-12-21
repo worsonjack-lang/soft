@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Darwin
+import Carbon
 
 // Isolated in-memory launcher driver. It never invokes NSWorkspace, pgrep, kill, open,
 // URLSession or NSApp. Synthetic environment strings exist only inside this mock and are
@@ -36,6 +37,20 @@ final class MockLauncherDriver: LauncherDriver {
     var slowProcessQueryAt: Int?
     var slowProcessQuerySeconds: Double = 0.25
     var slowHelperTermination: Shell.Termination?
+    var windowState: WindowObservationResult = .observed(.foreground)
+    var windowAfterActivate: WindowObservationResult?
+    var windowObservationCount = 0
+    var unhideCalls: [ChatGPTProcess] = []
+    /// Reproduces real AppKit observation: unhide() may return false while activate still works.
+    var unhideReturnValue = false
+    var activationResultOverride: ActivationOutcome?
+    var pauseDurations: [UInt64] = []
+    /// Test-only real suspension for the automatic success-dwell pause after a window
+    /// observation. Lets a manual action start while the old auto-exit is still in flight.
+    var dwellSuspensionNanoseconds: UInt64?
+    var reopenCalls: [ChatGPTProcess] = []
+    var reopenOutcomeOverride: ReopenOutcome?
+    var windowAfterReopen: WindowObservationResult?
 
     // Race injection points. Tests may mutate simulated state "while" an operation is pending.
     var onProbe: ((MockLauncherDriver, ProxyConfig) -> Void)?
@@ -46,6 +61,8 @@ final class MockLauncherDriver: LauncherDriver {
     var onReadProxy: ((MockLauncherDriver, Int) -> Void)?
     var onPause: ((MockLauncherDriver, Int) -> Void)?
     var onProcessQuery: ((MockLauncherDriver, Int) -> Void)?
+    var onWindowObservation: ((MockLauncherDriver, Int) -> Void)?
+    var onReopen: ((MockLauncherDriver, ChatGPTProcess, Int) -> Void)?
 
     var openChatGPTCount: Int { activateCalls.count }
 
@@ -130,8 +147,35 @@ final class MockLauncherDriver: LauncherDriver {
         events.append("activateAttempt:\(process.pid):\(process.startTime)")
         // Like NSRunningApplication.activate: an exited/replaced target is not resurrected.
         guard processes.contains(where: { $0.info == process }) else { return .finished(false) }
+        // Real AppKit observation: unhide() may report false while the following activate()
+        // still succeeds. The mock therefore records the native request but never short-circuits.
+        if case .observed(let snapshot) = windowState, snapshot.appIsHidden {
+            unhideCalls.append(process)
+            _ = unhideReturnValue
+            events.append("unhideRequest:\(process.pid):\(process.startTime)")
+        }
         onActivate?(self, process)
-        return .finished(true)
+        let outcome = activationResultOverride ?? .finished(true)
+        if outcome == .finished(true), let next = windowAfterActivate { windowState = next }
+        return outcome
+    }
+
+    func windowVisibility(for process: ChatGPTProcess) async -> WindowObservationResult {
+        windowObservationCount += 1
+        events.append("observeWindows:\(process.pid):\(windowObservationCount)")
+        onWindowObservation?(self, windowObservationCount)
+        guard processes.contains(where: { $0.info == process }) else { return .notRunning }
+        return windowState
+    }
+
+    func requestReopen(_ process: ChatGPTProcess) async -> ReopenOutcome {
+        reopenCalls.append(process)
+        events.append("reopenRequest:\(process.pid):\(reopenCalls.count)")
+        onReopen?(self, process, reopenCalls.count)
+        guard processes.contains(where: { $0.info == process }) else { return .skippedNotRunning }
+        if let configured = reopenOutcomeOverride { return configured }
+        if let next = windowAfterReopen { windowState = next }
+        return .requested
     }
 
     func launchChatGPT(proxy: ProxyConfig) async -> LaunchOutcome {
@@ -146,7 +190,12 @@ final class MockLauncherDriver: LauncherDriver {
 
     func pause(_ milliseconds: UInt64) async {
         pauseCount += 1
+        pauseDurations.append(milliseconds)
         onPause?(self, pauseCount)
+        if milliseconds == 700, windowObservationCount > 0, let delay = dwellSuspensionNanoseconds {
+            dwellSuspensionNanoseconds = nil
+            try? await Task.sleep(nanoseconds: delay)
+        }
         // No wall-clock delay: simulations are deterministic and isolated.
     }
 
@@ -208,6 +257,15 @@ struct CodexLinkTests {
             try? await Task.sleep(nanoseconds: 500_000)
         }
         return model.showRestartConfirmation
+    }
+
+    @MainActor
+    static func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async -> Bool {
+        for _ in 0..<5000 {
+            if predicate() { return true }
+            try? await Task.sleep(nanoseconds: 200_000)
+        }
+        return predicate()
     }
 
     static func run(_ name: String, _ body: () async -> Void) async {
@@ -1029,9 +1087,404 @@ struct CodexLinkTests {
             check(d2.autoExitCount == 1, "已有成功自动退出保留")
         }
 
+        // ===================== 1.2.3 public window evidence and recovery actions =====================
+
+        await run("W1 实测形状分类：两个332×261小浮窗加一个1470×862主窗，只有大主窗算前台成功证据") {
+            let pid: Int32 = 4242
+            let windows = [
+                PublicWindowDescriptor(ownerPID: pid, layer: 0, width: 332, height: 261, alpha: 1, isOnScreen: true),
+                PublicWindowDescriptor(ownerPID: pid, layer: 0, width: 332, height: 261, alpha: 1, isOnScreen: true),
+                PublicWindowDescriptor(ownerPID: pid, layer: 0, width: 1470, height: 862, alpha: 1, isOnScreen: true)
+            ]
+            let snapshot = WindowMetadataClassifier.snapshot(
+                appIsHidden: false, appIsActive: true, windows: windows,
+                ownerPID: pid, frontmostPID: pid, selfPID: 999
+            )
+            check(snapshot.mainWindowCount == 1 && snapshot.visibleMainWindowCount == 1, "只计一个合格主窗口")
+            check(snapshot.ignoredSmallWindowCount == 2, "两个实测小浮窗被排除")
+            check(snapshot.visibility == .visibleForeground, "有且仅有可见主窗且应用前台才报前台可见")
+        }
+
+        await run("W2 仅两个332×261小浮窗：不算主窗口成功；状态机自动失败后仅一次reopen并保留人工处理") {
+            let pid: Int32 = 4243
+            let windows = [
+                PublicWindowDescriptor(ownerPID: pid, layer: 0, width: 332, height: 261, alpha: 1, isOnScreen: true),
+                PublicWindowDescriptor(ownerPID: pid, layer: 0, width: 332, height: 261, alpha: 1, isOnScreen: true)
+            ]
+            let snapshot = WindowMetadataClassifier.snapshot(
+                appIsHidden: false, appIsActive: true, windows: windows,
+                ownerPID: pid, frontmostPID: pid, selfPID: 999
+            )
+            check(snapshot.mainWindowCount == 0 && snapshot.visibleMainWindowCount == 0, "没有合格主窗口")
+            check(snapshot.ignoredSmallWindowCount == 2 && snapshot.visibility == .noWindow, "小浮窗全被排除，不能报成功")
+
+            let p = ChatGPTProcess(pid: 8101, startTime: "synthetic-123-start-A")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(snapshot)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(model.phase == .failure && model.wakeRecoveryReason == .noMainWindow, "只有小浮窗时转人工恢复，不成功")
+            check(d.activateCalls == [p] && d.reopenCalls == [p], "先一次activate，再一次仅原实例reopen；不循环")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty && d.autoExitCount == 0, "没有新启动/重启/终止，也没有自动退出")
+            check(d.processes.map(\.info) == [p], "原进程保持同一身份")
+            check(model.detail.contains("小浮窗") && model.detail.contains("Dock 中的 ChatGPT"), "提示小浮窗不算主窗并引导点Dock")
+            check(!model.detail.contains("layer 0") && !model.detail.contains("PID"), "用户提示不暴露层级/PID技术词")
+            check(model.detail.count <= 72, "恢复说明足够短，可容纳原卡片三行内（实际\(model.detail.count)字符）")
+            check(model.showsWakeRecoveryActions && model.manualActionInProgress == false, "保留两种人工按钮且当前可点")
+        }
+
+        await run("W3 首次激活前的第三应用保护与公开reopen固定安全选项") {
+            check(SystemLauncherDriver.activationRespectsUser(targetPID: 10, targetIsActive: true, frontmostPID: 99, selfPID: 20), "目标已在前台可继续核实")
+            check(SystemLauncherDriver.activationRespectsUser(targetPID: 10, targetIsActive: false, frontmostPID: 20, selfPID: 20), "本助手仍在前台可首次激活")
+            check(SystemLauncherDriver.activationRespectsUser(targetPID: 10, targetIsActive: false, frontmostPID: 10, selfPID: 20), "目标自己前台可激活")
+            check(!SystemLauncherDriver.activationRespectsUser(targetPID: 10, targetIsActive: false, frontmostPID: 99, selfPID: 20), "探测等待期间用户切到第三应用则跳过首次激活")
+            let options = SystemLauncherDriver.reopenSendOptions
+            let raw = options.rawValue
+            check(options.contains(.noReply) && options.contains(.neverInteract) && options.contains(.dontRecord), "固定保留不回复/不交互/不记入最近项目")
+            check(raw & NSAppleEventDescriptor.SendOptions(rawValue: UInt(kAEDoNotPromptForUserConsent)).rawValue != 0, "固定保留不提示授权标志")
+            for reason in WakeRecoveryReason.allCases {
+                let text = reason.explanation() + reason.guidance
+                check(text.count <= 72, "\(reason) 的恢复文案约三行内（\(text.count)字符）")
+                check(!text.contains("PID") && !text.contains("layer") && !text.contains("activateAllWindows") && !text.contains("裸 open"), "\(reason) 文案不含内部技术词")
+            }
+            let smallText = WakeRecoveryReason.noMainWindow.explanation(
+                snapshot: WindowSnapshot(appIsHidden: false, appIsActive: true, mainWindowCount: 0,
+                                         visibleMainWindowCount: 0, ignoredSmallWindowCount: 2, frontmostIsCodexLink: false)
+            )
+            check(smallText.contains("只发现小浮窗") && !smallText.contains("PID"), "用户只看到易懂的小浮窗现象")
+        }
+
+        await run("W4 隐藏且原生unhide返回false仍继续activate，以事后真实可见为准成功，复用提示约700ms") {
+            let p = ChatGPTProcess(pid: 8201, startTime: "synthetic-123-start-B")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            d.windowAfterActivate = .observed(.foreground)
+            d.unhideReturnValue = false
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.unhideCalls == [p] && d.activateCalls == [p], "先请求原生unhide再activate，未因false提前退出")
+            check(d.reopenCalls.isEmpty, "首次激活后已确认前景主窗，不发送reopen")
+            check(model.phase == .success && model.wakeRecoveryReason == nil && d.autoExitCount == 1, "实际可见后成功并自动退出")
+            check(d.windowObservationCount == 1, "成功来自事后窗口元数据证据")
+            check(Array(d.pauseDurations.suffix(2)) == [700, 700], "复用成功核实后约700ms提示，同时保留700ms观察等待")
+            check(d.terminateCalls.isEmpty && d.launchCalls.isEmpty, "无重启无新启动")
+        }
+
+        await run("W5 最小化：首次activate未显示，第二次不重复activate而是仅向原实例reopen，可见后成功") {
+            let p = ChatGPTProcess(pid: 8301, startTime: "synthetic-123-start-C")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            d.windowAfterReopen = .observed(.foreground)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls == [p], "首次activate一次，第二线reopen一次")
+            check(d.events.filter { $0.hasPrefix("activateAttempt:") }.count == 1, "绝不重复activate")
+            check(d.events.filter { $0.hasPrefix("reopenRequest:") }.count == 1, "reopen不连发")
+            check(model.phase == .success && d.autoExitCount == 1 && d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "公开元数据确认后成功，无重启无新实例")
+            check(Array(d.pauseDurations.suffix(3)) == [700, 700, 700], "两次观察等待各700ms，成功提示复用约700ms")
+        }
+
+        await run("W6 窗口已关闭但进程仍活着：首次activate无效后用原实例reopen恢复，成功提示约700ms") {
+            let p = ChatGPTProcess(pid: 8401, startTime: "synthetic-123-start-D")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.noWindow)
+            d.windowAfterReopen = .observed(.foreground)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls == [p], "原实例首次activate后仅一次reopen")
+            check(d.launchCalls.isEmpty && d.processes.map(\.info) == [p], "没有启动第二个实例或自动重启")
+            check(model.phase == .success && d.autoExitCount == 1 && Array(d.pauseDurations.suffix(3)) == [700, 700, 700], "可见后成功，复用提示约700ms")
+        }
+
+        await run("W7 唤醒始终无法确认：最多一次activate加一次reopen，随后停留提示不清空，不循环抢焦点") {
+            let p = ChatGPTProcess(pid: 8501, startTime: "synthetic-123-start-E")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls == [p] && d.windowObservationCount == 2, "上限正好两次不同层请求、两次观察")
+            check(model.phase == .failure && model.wakeRecoveryReason == .hidden && d.autoExitCount == 0, "无法确认即停留人工态")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty && d.processes.map(\.info) == [p], "无重启无第二实例无终止")
+            check(d.pauseDurations.filter { $0 == 700 }.count == 2 && d.pauseDurations.filter { $0 == 1300 }.isEmpty, "失败不进入成功提示dwell")
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            check(d.activateCalls.count == 1 && d.reopenCalls.count == 1, "返回人工态后没有后台自动重试")
+        }
+
+        await run("W8 reopen被系统拒绝或发送失败：不再发送，明确失败提示并保留人工操作") {
+            let p = ChatGPTProcess(pid: 8601, startTime: "synthetic-123-start-F")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            d.reopenOutcomeOverride = .failed
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls == [p] && d.windowObservationCount == 1, "失败后不重发不继续观察循环")
+            check(model.phase == .failure && model.wakeRecoveryReason == .reopenFailed && d.autoExitCount == 0, "明确系统未能请求重新显示")
+            check(model.detail.contains("系统未能请 ChatGPT 原窗口重新显示") && model.detail.contains("Dock 中的 ChatGPT"), "有易懂失败说明、Dock引导及人工按钮语义")
+            check(model.detail.count <= 72, "失败说明保持简短")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "不裸open不重启")
+        }
+
+        await run("W9 首次激活后用户切到其他应用：窗口可见也不再抢回，不发送reopen") {
+            let p = ChatGPTProcess(pid: 8701, startTime: "synthetic-123-start-G")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.onActivate = { driver, _ in driver.windowState = .observed(.backgroundVisible) }
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls.isEmpty, "检测到主动切走后绝不再reopen")
+            check(model.phase == .failure && model.wakeRecoveryReason == .userSwitchedAway && d.autoExitCount == 0, "不报成功不自动退出，转人工")
+            check(model.detail.contains("前台已不是 ChatGPT") && model.detail.contains("已停止自动唤醒"), "中性说明前台已变，不臆测用户意图")
+            check(!model.detail.contains("主动切") && !model.detail.contains("你已"), "不把切换写成对用户动机的猜测")
+            check(model.detail.count <= 72, "前台切换提示简短")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "零重启零新实例")
+        }
+
+        await run("W10 等待隐藏唤醒时前台已变第三应用：不把reopen作为第二次尝试抢回") {
+            let p = ChatGPTProcess(pid: 8801, startTime: "synthetic-123-start-H")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            let thirdOwnedHidden = WindowSnapshot(
+                appIsHidden: true, appIsActive: false, mainWindowCount: 1, visibleMainWindowCount: 0,
+                ignoredSmallWindowCount: 0, frontmostIsCodexLink: false
+            )
+            d.windowState = .observed(thirdOwnedHidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls.isEmpty, "观察到第三应用后不进行第二次请求")
+            check(model.phase == .failure && model.wakeRecoveryReason == .userSwitchedAway && d.autoExitCount == 0, "停下等待人工决定")
+        }
+
+        await run("W11 reopen等待期间用户切走：即使开始显现也不报前台成功，不重发") {
+            let p = ChatGPTProcess(pid: 8851, startTime: "synthetic-123-start-I")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            d.windowAfterReopen = .observed(.foreground)
+            d.onPause = { driver, _ in
+                if driver.reopenCalls.count == 1 && driver.pauseDurations.last == 700 {
+                    driver.windowState = .observed(.backgroundVisible)
+                }
+            }
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls == [p], "只一次activate一次reopen")
+            check(model.phase == .failure && model.wakeRecoveryReason == .userSwitchedAway && d.autoExitCount == 0, "最终元数据为其他应用前台，不成功不退出")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "无自动重启")
+        }
+
+        await run("W12 reopen发送前驱动复核发现用户切走/已出现主窗：跳过而非误发，后者按当前可见证据成功") {
+            let p = ChatGPTProcess(pid: 8901, startTime: "synthetic-123-start-J")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            d.reopenOutcomeOverride = .skippedUserSwitchedAway
+            let stopped = LauncherModel(driver: d)
+            await stopped.connect()
+            check(d.reopenCalls == [p] && stopped.wakeRecoveryReason == .userSwitchedAway && d.autoExitCount == 0, "驱动确认已切走，模型不再尝试")
+
+            let d2 = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d2.windowState = .observed(.noWindow)
+            d2.reopenOutcomeOverride = .skippedAlreadyVisible
+            d2.onReopen = { driver, _, _ in driver.windowState = .observed(.foreground) }
+            let already = LauncherModel(driver: d2)
+            await already.connect()
+            check(d2.reopenCalls == [p] && already.phase == .success && d2.autoExitCount == 1, "假想发送前窗口已出现则驱动跳过；仍以实际元数据确认成功")
+        }
+
+        await run("W13 reopen请求竞态：代理关闭则旧结果作废并按新状态失败；原身份被替换则重新确认，不误报成功") {
+            let p1 = ChatGPTProcess(pid: 8951, startTime: "synthetic-123-start-K")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p1, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            d.onReopen = { driver, _, _ in
+                driver.proxy = nil
+                driver.windowState = .observed(.foreground)
+            }
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.reopenCalls == [p1] && d.autoExitCount == 0 && model.phase == .failure, "代理在await中关闭，可见性旧结果不能宣告成功")
+            check(model.diagnosis == .systemProxyClosed && d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "按当前代理关闭失败，无新启动/终止")
+
+            let p2 = ChatGPTProcess(pid: 8999, startTime: "synthetic-123-start-L")
+            let d2 = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p1, proxy: proxyA)])
+            d2.windowState = .observed(.minimized)
+            d2.onReopen = { driver, _, _ in driver.processes = [driver.wrong(p2)] }
+            let raced = LauncherModel(driver: d2)
+            let task = Task { await raced.connect() }
+            let prompt = await waitForConfirmation(raced)
+            check(prompt && raced.confirmationMessage.contains("PID 8999") && d2.reopenCalls == [p1], "原身份被替换后回到新身份确认")
+            check(d2.autoExitCount == 0 && d2.launchCalls.isEmpty, "旧reopen结果不用于新身份，未启动")
+            raced.answerRestartConfirmation(false)
+            await task.value
+            check(raced.phase == .cancelled && d2.terminateCalls.isEmpty, "取消后无额外信号")
+        }
+
+        await run("W14 窗口元数据不可读：不猜成功也不发reopen，保留人工操作且提示易懂") {
+            let p = ChatGPTProcess(pid: 9001, startTime: "synthetic-123-start-M")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowAfterActivate = .failure(.windowMetadataUnavailable)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(d.activateCalls == [p] && d.reopenCalls.isEmpty, "无法确认主窗是否已存在时不冒险发reopen")
+            check(model.phase == .failure && model.wakeRecoveryReason == .metadataUnavailable && d.autoExitCount == 0, "无法确认停留人工态")
+            check(model.detail.contains("无法确认 ChatGPT 主窗口是否已显示") && model.detail.contains("Dock 中的 ChatGPT"), "提示说明暂时无法确认并给人工路径")
+            check(!model.detail.contains("PID") && !model.detail.contains("layer") && !model.detail.contains("activateAllWindows") && !model.detail.contains("裸 open"), "无内部技术词")
+            check(model.detail.count <= 72, "元数据不可读提示简短")
+            check(model.showsWakeRecoveryActions && d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "保留人工选择且无重启/终止")
+        }
+
+        await run("W15 手动重新显示：自动失败后重新核验，单飞防连点，首次activate可见即成功并约700ms退出") {
+            let p = ChatGPTProcess(pid: 9101, startTime: "synthetic-123-start-N")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(model.wakeRecoveryReason == .hidden && d.activateCalls.count == 1 && d.reopenCalls.count == 1, "先处于自动失败人工态")
+            let envBefore = d.environmentCheckCount
+            d.windowState = .observed(.hidden)
+            d.windowAfterActivate = .observed(.foreground)
+            d.windowAfterReopen = nil
+            model.retryShowWindow()
+            model.retryShowWindow()
+            model.retryShowWindow()
+            check(model.manualActionInProgress, "点击后同步进入单飞，连点不能发起多任务")
+            let exited = await waitUntil { d.autoExitCount == 1 }
+            check(exited && model.phase == .success && model.wakeRecoveryReason == nil, "手动重新核验后成功")
+            check(d.activateCalls.count == 2 && d.reopenCalls.count == 1, "手动只追加一次activate；已可见不追加reopen")
+            check(d.environmentCheckCount >= envBefore + 2, "手动请求前后重新读取代理环境")
+            check(Array(d.pauseDurations.suffix(2)) == [700, 700], "手动成功复用提示约700ms")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "手动恢复无自动重启/终止")
+        }
+
+        await run("W16 手动重新显示也可用reopen：首次仍无主窗，再仅发一次给原实例，最终可见才成功") {
+            let p = ChatGPTProcess(pid: 9201, startTime: "synthetic-123-start-O")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.noWindow)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(model.wakeRecoveryReason == .noMainWindow && d.activateCalls.count == 1 && d.reopenCalls.count == 1, "自动阶段失败于主窗不可确认")
+            d.windowAfterReopen = .observed(.foreground)
+            let envBefore = d.environmentCheckCount
+            model.retryShowWindow()
+            let exited = await waitUntil { d.autoExitCount == 1 }
+            check(exited && model.phase == .success && model.wakeRecoveryReason == nil, "手动reopen后实际元数据可见才成功")
+            check(d.activateCalls.count == 2 && d.reopenCalls.count == 2, "每次显式点击最多一次activate加一次reopen")
+            check(d.environmentCheckCount >= envBefore + 4, "手动请求前、首次观察后、reopen前及reopen后均重新核验代理环境")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty && d.processes.map(\.info) == [p], "始终原实例无重启")
+            check(Array(d.pauseDurations.suffix(3)) == [700, 700, 700], "两次观察等待加约700ms提示")
+        }
+
+        await run("W17 手动重新显示前置复核失败：代理关闭或环境不匹配时有明确提示、自动请求次数不增加") {
+            let p = ChatGPTProcess(pid: 9301, startTime: "synthetic-123-start-P")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            d.proxy = nil
+            model.retryShowWindow()
+            let firstDone = await waitUntil { !model.manualActionInProgress }
+            check(firstDone && model.phase == .failure && model.wakeRecoveryReason == .verificationChanged, "代理失效则拒绝发送窗口请求，仍留人工态")
+            check(model.detail.contains("重新核验未通过") && model.detail.contains("系统代理已关闭或切换"), "明确提示失败原因")
+            check(model.detail.contains("「重新显示窗口」") && model.detail.contains("直接退出仅关闭本助手") && model.detail.count <= 72, "简短说明重试与退出作用")
+            check(d.activateCalls.count == 1 && d.reopenCalls.count == 1 && d.autoExitCount == 0, "手动复核失败没有新增窗口请求")
+            d.proxy = proxyA
+            d.environmentResultOverride = .mismatch
+            model.retryShowWindow()
+            let secondDone = await waitUntil { !model.manualActionInProgress }
+            check(secondDone && d.activateCalls.count == 1 && d.reopenCalls.count == 1, "环境不匹配也不得发送")
+            check(model.detail.contains("代理环境不再匹配") || model.detail.contains("环境"), "提示环境已变化")
+            check(d.launchCalls.isEmpty && d.terminateCalls.isEmpty && d.autoExitCount == 0, "失败无副作用")
+        }
+
+        await run("W18 手动请求期间代理关闭：await后立即作废，不报成功不自动退出不追加reopen") {
+            let p = ChatGPTProcess(pid: 9401, startTime: "synthetic-123-start-Q")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            d.windowAfterActivate = .observed(.foreground)
+            d.onActivate = { driver, _ in driver.proxy = nil }
+            model.retryShowWindow()
+            let done = await waitUntil { !model.manualActionInProgress }
+            check(done && model.phase == .failure && model.wakeRecoveryReason == .verificationChanged, "新代理状态使手动请求结果作废")
+            check(d.activateCalls.count == 2 && d.reopenCalls.count == 1 && d.autoExitCount == 0, "只记录已发出的手动activate尝试，不再发reopen")
+            check(model.detail.contains("系统代理已关闭或切换") && model.showsWakeRecoveryActions, "失败提示清楚并保留人工按钮")
+        }
+
+        await run("W19 直接退出仅关助手：防连点、复核不读环境、不发信号不启动不重启") {
+            let p = ChatGPTProcess(pid: 9501, startTime: "synthetic-123-start-R")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            let envBefore = d.environmentCheckCount
+            let activateBefore = d.activateCalls.count
+            let reopenBefore = d.reopenCalls.count
+            model.exitDirectly()
+            model.exitDirectly()
+            let exited = await waitUntil { d.autoExitCount == 1 }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            check(exited && d.autoExitCount == 1, "连点仅退出助手一次")
+            check(d.environmentCheckCount == envBefore, "退出助手不读取原进程环境")
+            check(d.activateCalls.count == activateBefore && d.reopenCalls.count == reopenBefore, "不再请求窗口")
+            check(d.terminateCalls.isEmpty && d.launchCalls.isEmpty && d.processes.map(\.info) == [p], "不退出ChatGPT、不启动、不重启")
+            check(model.headline == "正在退出 Codex Link" && model.detail.contains("不会退出、重启或激活 ChatGPT"), "退出文案不混淆作用对象")
+        }
+
+        await run("W20 成功提示延迟：复用约700ms、新启动约1300ms；打开旧自动退出失效于手动失败") {
+            let p = ChatGPTProcess(pid: 9601, startTime: "synthetic-123-start-S")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.hidden)
+            d.windowAfterActivate = .observed(.foreground)
+            let reused = LauncherModel(driver: d)
+            await reused.connect()
+            check(reused.phase == .success && Array(d.pauseDurations.suffix(2)) == [700, 700], "已运行进程：700ms观察等待+700ms成功提示")
+
+            let dn = MockLauncherDriver(proxy: proxyA)
+            let fresh = LauncherModel(driver: dn)
+            await fresh.connect()
+            check(fresh.phase == .success && Array(dn.pauseDurations.suffix(2)) == [700, 1300], "新启动：700ms观察等待+1300ms成功提示")
+            check(dn.autoExitCount == 1, "新启动仍自动退出")
+
+            let dg = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            dg.windowState = .observed(.hidden)
+            dg.windowAfterActivate = .observed(.foreground)
+            dg.dwellSuspensionNanoseconds = 220_000_000
+            let guardModel = LauncherModel(driver: dg)
+            let autoTask = Task { await guardModel.connect() }
+            let successReached = await waitUntil { guardModel.phase == .success && dg.windowObservationCount >= 1 }
+            check(successReached && dg.autoExitCount == 0, "旧自动退出正等待约700ms dwell")
+            dg.proxy = nil
+            guardModel.openChatGPT()
+            let manualFailed = await waitUntil { guardModel.wakeRecoveryReason != nil && !guardModel.manualActionInProgress }
+            await autoTask.value
+            check(manualFailed && guardModel.phase == .failure && guardModel.wakeRecoveryReason == .verificationChanged, "手动立即失败进入人工态")
+            check(dg.autoExitCount == 0, "手动动作已使旧自动退出失效：即使手动标志已复位也不得自动退出")
+            check(dg.activateCalls.count == 1 && dg.reopenCalls.isEmpty, "自动只做过一次activate，手动提前失败未追加窗口请求")
+        }
+
+        await run("W21 手动第一次窗口观察await期间代理环境由匹配变为mismatch：reopen前显式复核拦截，不发送第二请求") {
+            let p = ChatGPTProcess(pid: 9651, startTime: "synthetic-123-start-T")
+            let d = MockLauncherDriver(proxy: proxyA, processes: [dummyExpected(info: p, proxy: proxyA)])
+            d.windowState = .observed(.minimized)
+            let model = LauncherModel(driver: d)
+            await model.connect()
+            check(model.wakeRecoveryReason == .minimizedOrOffscreen && d.windowObservationCount == 2, "自动阶段两次观察后转人工")
+            check(d.activateCalls.count == 1 && d.reopenCalls.count == 1, "自动阶段各一次请求")
+            let envBefore = d.environmentCheckCount
+            d.onWindowObservation = { driver, count in
+                // Manual first windowVisibility is observation #3. Environment was matched just
+                // before this await; it changes while this observation is pending.
+                if count == 3 { driver.environmentResultOverride = .mismatch }
+            }
+            model.retryShowWindow()
+            let finished = await waitUntil { !model.manualActionInProgress }
+            check(finished && model.phase == .failure && model.wakeRecoveryReason == .verificationChanged, "手动核验转为失败并留在人工态")
+            check(d.windowObservationCount == 3, "只到手动第一次窗口观察，没有继续第二次")
+            check(d.environmentCheckCount >= envBefore + 3, "重开前重新调用环境核验并观察到mismatch")
+            check(d.activateCalls.count == 2 && d.reopenCalls.count == 1, "手动仅首次activate；reopen调用数保持自动阶段的一次")
+            check(model.detail.contains("代理环境已变化") && model.detail.contains("未请求重新显示"), "明确提示环境变化且未发第二请求")
+            check(d.autoExitCount == 0 && d.launchCalls.isEmpty && d.terminateCalls.isEmpty, "不成功不退出不重启")
+        }
+
         let report: [String: Any] = [
-            "version": "1.2.2-test-build5",
-            "mode": "isolated in-memory driver and scripted transport; plus explicitly synthetic local helper processes only. No real ChatGPT process control, launcher, URLSession or system-proxy changes.",
+            "version": "1.2.3-test-build6",
+            "mode": "isolated in-memory driver, pure public-metadata classifier and scripted transport; plus explicitly synthetic local helper processes only. No real ChatGPT process control, NSRunningApplication call, NSAppleEvent send, launcher, URLSession or system-proxy changes.",
             "passed": passed,
             "failed": failed,
             "tests": reports

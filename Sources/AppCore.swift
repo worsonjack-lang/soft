@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Foundation
 import SystemConfiguration
+import Carbon
 
 // MARK: - Pure model types
 
@@ -45,6 +46,7 @@ enum RuntimeCheckFailure: Error, Equatable, Sendable {
     case environmentOutputUnreadable
     case signalDeliveryFailed
     case activationUnavailable
+    case windowMetadataUnavailable
 
     var safeLabel: String {
         switch self {
@@ -57,6 +59,7 @@ enum RuntimeCheckFailure: Error, Equatable, Sendable {
         case .environmentOutputUnreadable: return "代理环境状态结果不完整"
         case .signalDeliveryFailed: return "无法向已核验进程发送退出信号"
         case .activationUnavailable: return "无法执行窗口激活"
+        case .windowMetadataUnavailable: return "无法读取系统窗口公开元数据"
         }
     }
 }
@@ -83,6 +86,17 @@ enum TerminationOutcome: Equatable, Sendable {
 enum ActivationOutcome: Equatable, Sendable {
     case finished(Bool)
     case unavailable(RuntimeCheckFailure)
+}
+
+/// Result of the second-line, PID-targeted public reopen request. It is sent only after
+/// native activation produced no visible main window and the user did not switch away.
+enum ReopenOutcome: Equatable, Sendable {
+    case requested
+    case skippedAlreadyVisible
+    case skippedUserSwitchedAway
+    case skippedProxyChanged
+    case skippedNotRunning
+    case failed
 }
 
 private struct VerifiedRunningProcess {
@@ -119,6 +133,12 @@ protocol LauncherDriver: AnyObject {
     func terminate(_ process: ChatGPTProcess) async -> TerminationOutcome
     /// Activates an already-running, verified application only. It must never launch a new process.
     func activate(_ process: ChatGPTProcess) async -> ActivationOutcome
+    /// Public `kAEReopenApplication` sent only to an exact verified live PID. Must never launch,
+    /// prompt for automation consent, interact with UI or send when a main window is already visible.
+    func requestReopen(_ process: ChatGPTProcess) async -> ReopenOutcome
+    /// Public, permissionless metadata only: app hidden/active flags plus owner PID, layer,
+    /// bounds, alpha and on-screen state. Never reads titles, contents or accessibility data.
+    func windowVisibility(for process: ChatGPTProcess) async -> WindowObservationResult
     /// Intentionally starts a new instance with proxy environment, only when none is running.
     func launchChatGPT(proxy: ProxyConfig) async -> LaunchOutcome
     func pause(_ milliseconds: UInt64) async
@@ -138,6 +158,10 @@ extension LauncherDriver {
     /// performs its own final proxy and identity gates after every suspension point.
     func bindExpectedProxy(_ proxy: ProxyConfig) {}
     func peekSystemProxy() -> ProxyConfig? { readSystemProxy() }
+    /// Old deterministic drivers have no window server; default to the successful visible
+    /// state so the preserved 1.2.2 regression scenarios retain their original meaning.
+    func windowVisibility(for process: ChatGPTProcess) async -> WindowObservationResult { .observed(.foreground) }
+    func requestReopen(_ process: ChatGPTProcess) async -> ReopenOutcome { .failed }
 }
 
 @MainActor
@@ -150,6 +174,23 @@ final class SystemLauncherDriver: LauncherDriver {
 
     private let diagnostics = LayeredNetworkDiagnostics(transport: URLSessionConnectivityTransport())
     private var expectedActionProxy: ProxyConfig?
+
+    /// Fixed public CoreServices send flags. Kept as a value so tests can assert all four
+    /// safety flags without sending any real event.
+    static let reopenSendOptions: NSAppleEventDescriptor.SendOptions = NSAppleEventDescriptor.SendOptions([
+        .noReply, .neverInteract, .dontRecord,
+        NSAppleEventDescriptor.SendOptions(rawValue: UInt(kAEDoNotPromptForUserConsent))
+    ])
+
+    /// First-line activation is intentionally cooperative: never pull focus from an unrelated
+    /// app the user moved to while Codex Link was probing the network. Only our own helper,
+    /// the verified target itself, or a target already reported active may be asked to activate.
+    nonisolated static func activationRespectsUser(
+        targetPID: Int32, targetIsActive: Bool, frontmostPID: Int32?, selfPID: Int32 = getpid()
+    ) -> Bool {
+        if targetIsActive || frontmostPID == targetPID || frontmostPID == selfPID { return true }
+        return false
+    }
 
     func bindExpectedProxy(_ proxy: ProxyConfig) {
         expectedActionProxy = proxy
@@ -292,7 +333,95 @@ final class SystemLauncherDriver: LauncherDriver {
               app.bundleIdentifier == Self.mainBundleIdentifier,
               let exe = app.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path,
               exe == Self.expectedExecutablePath else { return .finished(false) }
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard Self.activationRespectsUser(
+            targetPID: process.pid, targetIsActive: app.isActive, frontmostPID: frontmostPID
+        ) else { return .finished(false) }
+        // NSRunningApplication.activate never launches a process. A hidden app is asked to
+        // unhide, but unhide()'s Bool is only whether that request was accepted; real AppKit
+        // observation shows it can return false and the following activation still foregrounds
+        // the window. Therefore never exit early on unhide()==false; judge only actual metadata
+        // after this conditional activate.
+        if app.isHidden { _ = app.unhide() }
         return .finished(app.activate(options: [.activateAllWindows]))
+    }
+
+    /// Second-line recovery only. This is the public, PID-targeted CoreServices reopen event:
+    /// no launch-services open, no new instance, no reply, no interaction, no recent-items
+    /// recording and no consent prompt. We never call AEDeterminePermissionToAutomateTarget.
+    /// Every safety condition is synchronously rechecked after the final await and immediately
+    /// before sendEvent: bound proxy unchanged, exact unique identity alive, no visible main
+    /// window (so an existing main is never poked), and user has not moved to a third app.
+    func requestReopen(_ process: ChatGPTProcess) async -> ReopenOutcome {
+        let inspected = await runningProcesses()
+        guard let expected = expectedActionProxy, readSystemProxy() == expected else { return .skippedProxyChanged }
+        switch inspected {
+        case .failure: return .failed
+        case .success(let current):
+            guard current == [process] else { return .skippedNotRunning }
+        }
+        guard let app = NSRunningApplication(processIdentifier: process.pid),
+              !app.isTerminated,
+              app.bundleIdentifier == Self.mainBundleIdentifier,
+              let exe = app.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path,
+              exe == Self.expectedExecutablePath else { return .skippedNotRunning }
+        guard let descriptors = CoreGraphicsWindowReader.descriptors(ownerPID: process.pid) else { return .failed }
+        let snapshot = WindowMetadataClassifier.snapshot(
+            appIsHidden: app.isHidden,
+            appIsActive: app.isActive,
+            windows: descriptors,
+            ownerPID: process.pid,
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
+        // Reopen is only a fallback for "alive, but no visible main window". If a main window
+        // appeared during our earlier checks, do not send a redundant reopen event.
+        if snapshot.visibleMainWindowCount > 0 || snapshot.visibility == .visibleForeground {
+            return .skippedAlreadyVisible
+        }
+        // If neither the target nor Codex Link is frontmost, the user moved to another app.
+        if !snapshot.appIsActive && !snapshot.frontmostIsCodexLink { return .skippedUserSwitchedAway }
+
+        let target = NSAppleEventDescriptor(processIdentifier: process.pid)
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEReopenApplication),
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        do {
+            _ = try event.sendEvent(options: Self.reopenSendOptions, timeout: 0.4)
+            return .requested
+        } catch {
+            return .failed
+        }
+    }
+
+    /// Reads public window metadata after revalidating the exact live process identity.
+    /// It never calls activate/unhide/open, never reads kCGWindowName or contents, and uses
+    /// no screen recording, accessibility, automation or input-monitoring permission.
+    func windowVisibility(for process: ChatGPTProcess) async -> WindowObservationResult {
+        let inspected = await runningProcesses()
+        switch inspected {
+        case .failure(let failure): return .failure(failure)
+        case .success(let current):
+            guard current == [process] else { return .notRunning }
+        }
+        guard let app = NSRunningApplication(processIdentifier: process.pid),
+              !app.isTerminated,
+              app.bundleIdentifier == Self.mainBundleIdentifier,
+              let exe = app.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path,
+              exe == Self.expectedExecutablePath else { return .failure(.windowMetadataUnavailable) }
+        guard let descriptors = CoreGraphicsWindowReader.descriptors(ownerPID: process.pid) else {
+            return .failure(.windowMetadataUnavailable)
+        }
+        return .observed(WindowMetadataClassifier.snapshot(
+            appIsHidden: app.isHidden,
+            appIsActive: app.isActive,
+            windows: descriptors,
+            ownerPID: process.pid,
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        ))
     }
 
     /// Explicit new-instance launch with minimal proxy settings. Refuses on failed inspection
@@ -365,19 +494,31 @@ final class LauncherModel: ObservableObject {
     @Published var confirmationMessage: String = ""
     /// Published for observability/tests; existing visual style and text cards are unchanged.
     @Published private(set) var diagnosis: NetworkDiagnosis = .notChecked
+    /// Non-nil only while automatic waking could not be confirmed. Existing failure styling
+    /// and window geometry stay unchanged; the bottom actions become the two manual choices.
+    @Published private(set) var wakeRecoveryReason: WakeRecoveryReason?
+    @Published private(set) var manualActionInProgress = false
 
     private let driver: any LauncherDriver
     private var operationInProgress = false
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var pendingRestart: RestartApproval?
     private var verifiedRunning: VerifiedRunningProcess?
+    private var recoveryTarget: VerifiedRunningProcess?
     private var launchAttempts = 0
+    private var successPresentationGeneration = 0
 
     private let maxStateIterations = 10
     private let maxLaunchAttempts = 2
     private let launchWaitMilliseconds = 8_000
     private let launchPollMilliseconds = 200
     private let terminateWaitPolls = 15
+    private let maxAutomaticWakeRequests = 2
+    private let wakeSettleMilliseconds: UInt64 = 700
+    private let reusedSuccessDwellMilliseconds: UInt64 = 700
+    private let newLaunchSuccessDwellMilliseconds: UInt64 = 1_300
+
+    var showsWakeRecoveryActions: Bool { wakeRecoveryReason != nil }
 
     init(driver: (any LauncherDriver)? = nil) {
         self.driver = driver ?? SystemLauncherDriver()
@@ -389,6 +530,9 @@ final class LauncherModel: ObservableObject {
 
     private func fail(_ title: String, _ message: String, diagnosis newDiagnosis: NetworkDiagnosis? = nil) {
         verifiedRunning = nil
+        recoveryTarget = nil
+        wakeRecoveryReason = nil
+        successPresentationGeneration += 1
         phase = .failure
         headline = title
         detail = message
@@ -453,28 +597,51 @@ final class LauncherModel: ObservableObject {
         continuation?.resume(returning: approved)
     }
 
-    /// UI button: never `open -a`; runs identity/environment checks asynchronously and only
-    /// activates the exact previously verified live instance.
+    /// Success-screen action. Like every manual action it is single-flight, revalidates the
+    /// original identity/proxy/environment, and then verifies real foreground visibility.
     func openChatGPT() {
-        guard let verified = verifiedRunning else { return }
+        guard wakeRecoveryReason == nil, let verified = verifiedRunning, !manualActionInProgress else { return }
+        manualActionInProgress = true
+        // Invalidate any automatic success-dwell exit already in flight.
+        successPresentationGeneration += 1
+        Task { [weak self] in
+            await self?.performManualShow(target: verified)
+        }
+    }
+
+    /// Recovery button. A double click cannot send a second window request while one manual
+    /// action is in flight. Each new explicit click performs one fresh bounded request.
+    func retryShowWindow() {
+        guard wakeRecoveryReason != nil, let target = recoveryTarget, !manualActionInProgress else { return }
+        manualActionInProgress = true
+        successPresentationGeneration += 1
+        Task { [weak self] in
+            await self?.performManualShow(target: target)
+        }
+    }
+
+    /// Recovery button: close Codex Link only. It never quits/terminates/restarts ChatGPT.
+    /// Read-only identity/proxy checks are refreshed first, but their outcome never traps the
+    /// user inside this helper or turns this into a process-control action.
+    func exitDirectly() {
+        guard wakeRecoveryReason != nil, !manualActionInProgress else { return }
+        manualActionInProgress = true
+        successPresentationGeneration += 1
+        isWorking = true
+        headline = "正在退出 Codex Link"
+        detail = "仅关闭本助手；不会退出、重启或激活 ChatGPT。"
+        let target = recoveryTarget
         Task { [weak self] in
             guard let self else { return }
-            guard self.verifiedRunning?.process == verified.process,
-                  self.driver.readSystemProxy() == verified.proxy else { return }
-            let inspected = await self.driver.runningProcesses()
-            guard self.verifiedRunning?.process == verified.process,
-                  self.driver.peekSystemProxy() == verified.proxy else { return }
-            guard case .success(let current) = inspected, current == [verified.process] else { return }
-            let environment = await self.driver.hasExpectedProxyEnvironment(for: verified.process, proxy: verified.proxy)
-            // The environment read suspends. Re-check proxy and exact identity after it returns.
-            guard environment == .matched,
-                  self.verifiedRunning?.process == verified.process,
-                  self.driver.peekSystemProxy() == verified.proxy,
-                  case .success(let stillCurrent) = await self.driver.runningProcesses(),
-                  stillCurrent == [verified.process] else { return }
-            guard self.driver.peekSystemProxy() == verified.proxy else { return }
-            self.driver.bindExpectedProxy(verified.proxy)
-            _ = await self.driver.activate(verified.process)
+            if let target, self.driver.readSystemProxy() == target.proxy {
+                // Identity/proxy recheck is optional and read-only. Exiting this helper never
+                // needs the target's environment and never acts on the target process.
+                _ = await self.driver.runningProcesses()
+                _ = self.driver.peekSystemProxy()
+            } else {
+                _ = self.driver.readSystemProxy()
+            }
+            self.driver.autoExit()
         }
     }
 
@@ -484,11 +651,87 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    private func recoveryReason(for state: WindowVisibilityState) -> WakeRecoveryReason? {
+        switch state {
+        case .visibleForeground: return nil
+        case .visibleBackground: return .userSwitchedAway
+        case .hidden: return .hidden
+        case .minimizedOrOffscreen: return .minimizedOrOffscreen
+        case .noWindow: return .noMainWindow
+        }
+    }
+
+    private func presentWakeRecovery(
+        _ reason: WakeRecoveryReason,
+        process: ChatGPTProcess,
+        proxy: ProxyConfig,
+        snapshot: WindowSnapshot? = nil,
+        failure: RuntimeCheckFailure? = nil,
+        manualMessage: String? = nil
+    ) {
+        verifiedRunning = nil
+        recoveryTarget = VerifiedRunningProcess(process: process, proxy: proxy)
+        wakeRecoveryReason = reason
+        successPresentationGeneration += 1
+        phase = .failure
+        progress = 1
+        isWorking = false
+        manualActionInProgress = false
+        headline = reason.headline
+        let phenomenon = manualMessage ?? reason.explanation(snapshot: snapshot, failure: failure)
+        detail = (phenomenon.hasSuffix("。") ? phenomenon : phenomenon + "。") + reason.guidance
+    }
+
+    private func finishWakeSuccess(
+        process: ChatGPTProcess,
+        proxy: ProxyConfig,
+        reused: Bool,
+        manual: Bool,
+        probe: ProbeOutcome?
+    ) async {
+        phase = .success
+        progress = 1
+        isWorking = false
+        successPresentationGeneration += 1
+        let presentationGeneration = successPresentationGeneration
+        verifiedRunning = VerifiedRunningProcess(process: process, proxy: proxy)
+        recoveryTarget = nil
+        wakeRecoveryReason = nil
+        if reused {
+            if let probe {
+                diagnosis = probe.diagnosis
+                detail = "代理探测通过，主窗口已在前台显示。\n若仍等待加载，请以 ChatGPT 界面为准。"
+            } else {
+                detail = "已重新核验代理与原窗口，主窗口已在前台显示。"
+            }
+            headline = "ChatGPT 已在运行"
+        } else {
+            diagnosis = .startedPendingLoad
+            headline = "已启动，等待模型加载"
+            detail = "已用当前代理启动 ChatGPT，主窗口已在前台显示。\n请以界面出现模型名为加载完成。"
+        }
+        let dwell = reused ? reusedSuccessDwellMilliseconds : newLaunchSuccessDwellMilliseconds
+        await pause(dwell)
+        // A manual action started during the automatic dwell invalidates this presentation
+        // even if that manual action fails quickly and resets manualActionInProgress to false.
+        // Only the still-current success presentation may auto-exit; an explicit manual success
+        // owns its own exit call.
+        if manual {
+            driver.autoExit()
+        } else if presentationGeneration == successPresentationGeneration,
+                  !manualActionInProgress,
+                  wakeRecoveryReason == nil,
+                  phase == .success {
+            driver.autoExit()
+        }
+    }
+
     private func wakeExisting(_ process: ChatGPTProcess, proxy: ProxyConfig, probe: ProbeOutcome, reused: Bool) async -> FlowDecision {
         verifiedRunning = nil
+        recoveryTarget = nil
+        wakeRecoveryReason = nil
         guard driver.readSystemProxy() == proxy else { return .recheck }
         let beforeResult = await driver.runningProcesses()
-        // Every suspension point is followed by a fresh proxy and identity observation.
         guard driver.peekSystemProxy() == proxy else { return .recheck }
         let before: [ChatGPTProcess]
         switch beforeResult {
@@ -501,53 +744,271 @@ final class LauncherModel: ObservableObject {
         if case .failure(let failure) = envBefore { failProcessInspection(failure, operation: "唤醒前核对代理环境"); return .finished }
         guard envBefore == .matched else { return .recheck }
 
-        progress = reused ? 0.80 : 0.90
-        headline = "正在唤醒 ChatGPT"
-        detail = "已核对当前代理、PID \(process.pid) 与启动时间，正在切换到已验证的现有窗口…"
+        for requestNumber in 1...maxAutomaticWakeRequests {
+            // Retries are bounded and fully revalidated. The initial request was just verified.
+            if requestNumber > 1 {
+                guard driver.readSystemProxy() == proxy else { return .recheck }
+                let retryProcess = await driver.runningProcesses()
+                guard driver.peekSystemProxy() == proxy else { return .recheck }
+                switch retryProcess {
+                case .failure(let failure): failProcessInspection(failure, operation: "重新显示前复核进程"); return .finished
+                case .success(let current): guard current == [process] else { return .recheck }
+                }
+                let retryEnvironment = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
+                guard driver.peekSystemProxy() == proxy else { return .recheck }
+                if case .failure(let failure) = retryEnvironment { failProcessInspection(failure, operation: "重新显示前核对代理环境"); return .finished }
+                guard retryEnvironment == .matched else { return .recheck }
+            }
+
+            progress = reused ? 0.80 : 0.90
+            driver.bindExpectedProxy(proxy)
+            if requestNumber == 1 {
+                headline = "正在唤醒 ChatGPT"
+                detail = "代理与进程核验通过，正在请求原实例显示窗口…"
+                let activation = await driver.activate(process)
+                guard driver.peekSystemProxy() == proxy else { return .recheck }
+                switch activation {
+                case .unavailable(let failure):
+                    failProcessInspection(failure, operation: "激活窗口前复核")
+                    return .finished
+                case .finished(true), .finished(false):
+                    // Return values only acknowledge that a request was sent/allowed. Even false
+                    // can coincide with real visibility; always inspect public metadata below.
+                    break
+                }
+            } else {
+                // First activate produced no visible main window and the user did not switch
+                // to a third app. Use the public PID-targeted reopen event exactly once.
+                headline = "正在请原实例重新显示窗口"
+                detail = "首次请求后仍未见主窗口，正在请原实例重新显示窗口…"
+                let reopened = await driver.requestReopen(process)
+                guard driver.peekSystemProxy() == proxy else { return .recheck }
+                switch reopened {
+                case .requested, .skippedAlreadyVisible:
+                    break
+                case .skippedUserSwitchedAway:
+                    presentWakeRecovery(.userSwitchedAway, process: process, proxy: proxy)
+                    return .finished
+                case .skippedProxyChanged:
+                    return .recheck
+                case .skippedNotRunning:
+                    return .recheck
+                case .failed:
+                    presentWakeRecovery(.reopenFailed, process: process, proxy: proxy)
+                    return .finished
+                }
+            }
+            await pause(wakeSettleMilliseconds)
+
+            // Async activation and settling can hide exit, replacement, proxy switch or failed reads.
+            guard driver.readSystemProxy() == proxy else { return .recheck }
+            let afterResult = await driver.runningProcesses()
+            guard driver.peekSystemProxy() == proxy else { return .recheck }
+            let after: [ChatGPTProcess]
+            switch afterResult {
+            case .failure(let failure): failProcessInspection(failure, operation: "唤醒后复核进程"); return .finished
+            case .success(let value): after = value
+            }
+            guard after == [process] else { return .recheck }
+            let envAfter = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
+            guard driver.peekSystemProxy() == proxy else { return .recheck }
+            if case .failure(let failure) = envAfter { failProcessInspection(failure, operation: "唤醒后核对代理环境"); return .finished }
+            guard envAfter == .matched else { return .recheck }
+
+            // Never infer success from activate()/reopen return values. Observe public metadata
+            // as the final state evidence; production also rechecks exact process identity.
+            let observation = await driver.windowVisibility(for: process)
+            guard driver.peekSystemProxy() == proxy else { return .recheck }
+            switch observation {
+            case .notRunning:
+                return .recheck
+            case .failure(let failure):
+                presentWakeRecovery(.metadataUnavailable, process: process, proxy: proxy, failure: failure)
+                return .finished
+            case .observed(let snapshot):
+                if let reason = recoveryReason(for: snapshot.visibility) {
+                    // If neither target nor this helper owns the foreground, the user has moved
+                    // to another app. Stop immediately; never pull focus back automatically.
+                    if !snapshot.appIsActive && !snapshot.frontmostIsCodexLink {
+                        presentWakeRecovery(.userSwitchedAway, process: process, proxy: proxy, snapshot: snapshot)
+                        return .finished
+                    }
+                    if requestNumber >= maxAutomaticWakeRequests || reason == .userSwitchedAway {
+                        presentWakeRecovery(reason, process: process, proxy: proxy, snapshot: snapshot)
+                        return .finished
+                    }
+                    // Alive, no visible main window, no third-app switch: the single allowed
+                    // second line is a PID-targeted reopen, never a second activate or open.
+                    continue
+                }
+                await finishWakeSuccess(process: process, proxy: proxy, reused: reused, manual: false, probe: probe)
+                return .finished
+            }
+        }
+        // The bounded loop always returns from either request; this is an unreachable safeguard.
+        presentWakeRecovery(.reopenFailed, process: process, proxy: proxy)
+        return .finished
+    }
+
+    /// One explicit manual reveal request. All automatic retry state was cleared before this
+    /// is called; this method performs exactly one native request and never reschedules itself.
+    private func performManualShow(target: VerifiedRunningProcess) async {
+        let process = target.process
+        let proxy = target.proxy
+        func reject(_ message: String, reason: WakeRecoveryReason = .verificationChanged, snapshot: WindowSnapshot? = nil, failure: RuntimeCheckFailure? = nil) {
+            presentWakeRecovery(reason, process: process, proxy: proxy, snapshot: snapshot, failure: failure, manualMessage: message)
+        }
+
+        guard driver.readSystemProxy() == proxy else {
+            reject("重新核验未通过：系统代理已关闭或切换")
+            return
+        }
+        let beforeResult = await driver.runningProcesses()
+        guard driver.peekSystemProxy() == proxy else { reject("重新核验未通过：系统代理已关闭或切换"); return }
+        switch beforeResult {
+        case .failure(let failure):
+            reject("暂时无法确认原 ChatGPT 进程状态", failure: failure); return
+        case .success(let before):
+            guard before == [process] else { reject("原 ChatGPT 进程已退出或已变化"); return }
+        }
+        let envBefore = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
+        guard driver.peekSystemProxy() == proxy else { reject("重新核验未通过：系统代理已关闭或切换"); return }
+        switch envBefore {
+        case .failure(let failure): reject("暂时无法核对原进程的代理环境", failure: failure); return
+        case .matched: break
+        case .mismatch, .notRunning: reject("原进程的代理环境已变化或进程已退出"); return
+        }
+
+        phase = .working
+        isWorking = true
+        progress = 0.90
+        headline = "正在重新显示 ChatGPT 窗口"
+        detail = "代理与原进程核验通过，正在请求原窗口重新显示…"
         driver.bindExpectedProxy(proxy)
         let activation = await driver.activate(process)
-        guard driver.peekSystemProxy() == proxy else { return .recheck }
+        guard driver.peekSystemProxy() == proxy else { reject("请求期间系统代理已关闭或切换"); return }
         switch activation {
-        case .unavailable(let failure): failProcessInspection(failure, operation: "激活窗口前复核"); return .finished
+        case .unavailable(let failure):
+            reject("暂时无法执行窗口显示请求", failure: failure); return
+        case .finished(false):
+            // Do not infer failure from the Bool alone; inspect actual public metadata below.
+            break
         case .finished(true): break
-        case .finished(false): return .recheck
         }
-        await pause(700)
+        await pause(wakeSettleMilliseconds)
 
-        // Async activation wait can hide an exit, replacement, proxy switch or failed inspection.
-        guard driver.readSystemProxy() == proxy else { return .recheck }
+        guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
         let afterResult = await driver.runningProcesses()
-        guard driver.peekSystemProxy() == proxy else { return .recheck }
-        let after: [ChatGPTProcess]
+        guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
         switch afterResult {
-        case .failure(let failure): failProcessInspection(failure, operation: "唤醒后复核进程"); return .finished
-        case .success(let value): after = value
+        case .failure(let failure): reject("暂时无法确认原 ChatGPT 进程状态", failure: failure); return
+        case .success(let after): guard after == [process] else { reject("原 ChatGPT 进程已退出或已变化"); return }
         }
-        guard after == [process] else { return .recheck }
         let envAfter = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
-        // This is the last suspension before reporting success. A proxy close/switch during
-        // the third environment read invalidates everything and must prevent success/auto-exit.
-        guard driver.peekSystemProxy() == proxy else { return .recheck }
-        if case .failure(let failure) = envAfter { failProcessInspection(failure, operation: "唤醒后核对代理环境"); return .finished }
-        guard envAfter == .matched else { return .recheck }
-
-        phase = .success
-        progress = 1
-        verifiedRunning = VerifiedRunningProcess(process: process, proxy: proxy)
-        if reused {
-            diagnosis = probe.diagnosis
-            headline = "ChatGPT 已在运行"
-            detail = "当前进程已使用 \(proxy.url)，探测结果为 \(probe.detail)。\n是否需要等待模型加载，请以 ChatGPT 界面显示为准。"
-        } else {
-            // Reachability is proven, but the UI/model may still be loading: do not call this ready.
-            diagnosis = .startedPendingLoad
-            headline = "已启动，等待模型加载"
-            detail = "已用当前系统代理 \(proxy.url) 启动并核对 ChatGPT；网络探测通过仅说明链路可达。\n请以界面为准：输入框旁出现模型名才表示加载完成；若一直加载，可能是代理节点本身不稳定。"
+        guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
+        switch envAfter {
+        case .failure(let failure): reject("暂时无法核对原进程的代理环境", failure: failure); return
+        case .matched: break
+        case .mismatch, .notRunning: reject("原进程的代理环境已变化或进程已退出"); return
         }
-        isWorking = false
-        await pause(reused ? 1900 : 2600)
-        driver.autoExit()
-        return .finished
+        let observation = await driver.windowVisibility(for: process)
+        guard driver.peekSystemProxy() == proxy else { reject("核验窗口期间系统代理已关闭或切换"); return }
+        switch observation {
+        case .notRunning:
+            reject("核验时原 ChatGPT 进程已退出")
+        case .failure(let failure):
+            reject("暂时无法确认 ChatGPT 主窗口状态", reason: .metadataUnavailable, failure: failure)
+        case .observed(let snapshot):
+            if let reason = recoveryReason(for: snapshot.visibility) {
+                if !snapshot.appIsActive && !snapshot.frontmostIsCodexLink {
+                    reject("前台已不是 ChatGPT，已停止自动唤醒", reason: .userSwitchedAway, snapshot: snapshot)
+                    return
+                }
+                if reason == .userSwitchedAway {
+                    reject("前台已不是 ChatGPT，已停止自动唤醒", reason: reason, snapshot: snapshot)
+                    return
+                }
+                // The first window observation suspended. Before the second-line reopen,
+                // explicitly re-read the exact process and proxy environment and re-check the
+                // proxy after every await. A previously matched result is never carried across
+                // this observation into requestReopen.
+                guard driver.peekSystemProxy() == proxy else { reject("系统代理已关闭或切换"); return }
+                let reopenBeforeResult = await driver.runningProcesses()
+                guard driver.peekSystemProxy() == proxy else { reject("重新核验：系统代理已关闭或切换"); return }
+                switch reopenBeforeResult {
+                case .failure(let failure): reject("暂时无法确认原 ChatGPT 进程状态", failure: failure); return
+                case .success(let current):
+                    guard current == [process] else { reject("原 ChatGPT 进程已退出或已变化"); return }
+                }
+                let reopenBeforeEnvironment = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
+                guard driver.peekSystemProxy() == proxy else { reject("重新核验：系统代理已关闭或切换"); return }
+                switch reopenBeforeEnvironment {
+                case .failure(let failure): reject("暂时无法核对原进程的代理环境", failure: failure); return
+                case .matched: break
+                case .mismatch, .notRunning: reject("原进程的代理环境已变化，未请求重新显示"); return
+                }
+                // Still alive, environment still matches, no visible main window, and the user
+                // has not switched to a third app. One explicit manual click may now use the
+                // PID-targeted reopen fallback; the driver repeats final synchronous gates.
+                headline = "正在请原实例重新显示窗口"
+                detail = "首次请求后仍未见主窗口，正在请原实例重新显示窗口…"
+                driver.bindExpectedProxy(proxy)
+                let reopened = await driver.requestReopen(process)
+                guard driver.peekSystemProxy() == proxy else { reject("请求期间系统代理已关闭或切换"); return }
+                switch reopened {
+                case .requested, .skippedAlreadyVisible: break
+                case .skippedUserSwitchedAway:
+                    reject("前台已不是 ChatGPT，未发送重新显示请求", reason: .userSwitchedAway); return
+                case .skippedProxyChanged:
+                    reject("发送前系统代理已关闭或切换"); return
+                case .skippedNotRunning:
+                    reject("发送前原 ChatGPT 进程已退出或已变化"); return
+                case .failed:
+                    reject("系统未能请原窗口重新显示", reason: .reopenFailed); return
+                }
+                await pause(wakeSettleMilliseconds)
+                guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
+                let againResult = await driver.runningProcesses()
+                guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
+                switch againResult {
+                case .failure(let failure): reject("暂时无法确认原 ChatGPT 进程状态", failure: failure); return
+                case .success(let again): guard again == [process] else { reject("原 ChatGPT 进程已退出或已变化"); return }
+                }
+                let envAgain = await driver.hasExpectedProxyEnvironment(for: process, proxy: proxy)
+                guard driver.peekSystemProxy() == proxy else { reject("等待期间系统代理已关闭或切换"); return }
+                switch envAgain {
+                case .failure(let failure): reject("暂时无法核对原进程的代理环境", failure: failure); return
+                case .matched: break
+                case .mismatch, .notRunning: reject("原进程的代理环境已变化或进程已退出"); return
+                }
+                let finalObservation = await driver.windowVisibility(for: process)
+                guard driver.peekSystemProxy() == proxy else { reject("核验窗口期间系统代理已关闭或切换"); return }
+                switch finalObservation {
+                case .notRunning:
+                    reject("核验时原 ChatGPT 进程已退出")
+                case .failure(let failure):
+                    reject("暂时无法确认 ChatGPT 主窗口状态", reason: .metadataUnavailable, failure: failure)
+                case .observed(let finalSnapshot):
+                    if let finalReason = recoveryReason(for: finalSnapshot.visibility) {
+                        let effective = (!finalSnapshot.appIsActive && !finalSnapshot.frontmostIsCodexLink)
+                            ? WakeRecoveryReason.userSwitchedAway : finalReason
+                        let message: String
+                        if effective == .userSwitchedAway {
+                            message = "前台已不是 ChatGPT，已停止自动唤醒"
+                        } else if finalSnapshot.ignoredSmallWindowCount > 0 && finalSnapshot.mainWindowCount == 0 {
+                            message = "仍只发现小浮窗，未确认主窗口"
+                        } else {
+                            message = "仍未能确认主窗口已显示在前台"
+                        }
+                        reject(message, reason: effective, snapshot: finalSnapshot)
+                    } else {
+                        await finishWakeSuccess(process: process, proxy: proxy, reused: true, manual: true, probe: nil)
+                    }
+                }
+            } else {
+                await finishWakeSuccess(process: process, proxy: proxy, reused: true, manual: true, probe: nil)
+            }
+        }
     }
 
     private func awaitLaunchedProcess(proxy: ProxyConfig) async -> LaunchWatchResult {
@@ -617,7 +1078,7 @@ final class LauncherModel: ObservableObject {
         launchAttempts += 1
         progress = 0.74
         headline = "正在启动 ChatGPT"
-        detail = "已核对系统代理 \(proxy.url) 且没有现有主进程，正在带代理参数启动新实例…"
+        detail = "代理核验通过，ChatGPT 未运行；正在启动新实例…"
         driver.bindExpectedProxy(proxy)
         let launch = await driver.launchChatGPT(proxy: proxy)
         guard driver.peekSystemProxy() == proxy else { return .recheck }
@@ -702,11 +1163,14 @@ final class LauncherModel: ObservableObject {
     }
 
     func connect() async {
-        guard !operationInProgress else { return }
+        guard !operationInProgress, !manualActionInProgress else { return }
         operationInProgress = true
         defer { operationInProgress = false }
 
         verifiedRunning = nil
+        recoveryTarget = nil
+        wakeRecoveryReason = nil
+        manualActionInProgress = false
         launchAttempts = 0
         isWorking = true
         phase = .working

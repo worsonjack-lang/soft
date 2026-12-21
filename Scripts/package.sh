@@ -7,8 +7,8 @@ STAGE_PARENT="$PROJECT_ROOT/Build/PackageStage"
 STAGED_APP="$STAGE_PARENT/Codex Link.app"
 DIST="$PROJECT_ROOT/Dist"
 ZIP="$DIST/${ARTIFACT_BASENAME}.app.zip"
-mkdir -p "$DIST" "$PROJECT_ROOT/TestRecords"
-LOG="$PROJECT_ROOT/TestRecords/package.log"
+mkdir -p "$DIST" "$RECORDS"
+LOG="$RECORDS/package.log"
 : > "$LOG"
 exec > >(tee -a "$LOG") 2>&1
 

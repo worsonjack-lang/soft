@@ -95,7 +95,7 @@ final class URLSessionConnectivityTransport: ConnectivityTransport {
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
-        request.setValue("CodexLink/1.2.2 connectivity-probe", forHTTPHeaderField: "User-Agent")
+        request.setValue("CodexLink/1.2.3 connectivity-probe", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (_, response) = try await session.data(for: request)

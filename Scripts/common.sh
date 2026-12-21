@@ -3,15 +3,18 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.2.2"
-BUILD="5"
+VERSION="1.2.3"
+BUILD="6"
 BUNDLE_ID="com.corn.codexlink"
 EXECUTABLE_NAME="CodexLink"
 ARTIFACT_BASENAME="CodexLink-${VERSION}-build${BUILD}"
-ORIGINAL_VERSION="1.2.1"
-ORIGINAL_BUILD="4"
-ORIGINAL_APP_SHA256="84400abe97412893d69c22e513c25d11bfd2df021827124b939f430ac5abacc3"
-ORIGINAL_ARCHIVE="${PROJECT_ROOT}/backups/1.2.1/CodexLink-1.2.1-build4.app.zip"
+RECORDS="${PROJECT_ROOT}/TestRecords/${ARTIFACT_BASENAME}"
+# Rollback anchor for this development cycle is the compressed previous installed release.
+ORIGINAL_VERSION="1.2.2"
+ORIGINAL_BUILD="5"
+ORIGINAL_APP_SHA256="c3e47898a8c592c3f9ee8b57183d6bedf25e84a8b15f59e0dc0f7ed85787c92d"
+ORIGINAL_ARCHIVE="${PROJECT_ROOT}/backups/1.2.2/CodexLink-1.2.2-build5.app.zip"
+BACKUP_DIR="${PROJECT_ROOT}/backups/${ORIGINAL_VERSION}"
 PRODUCTION_INSTALL_TARGET="/Applications/Codex Link.app"
 SANDBOX_INSTALL_TARGET="${PROJECT_ROOT}/Build/RollbackTest/Applications/Codex Link.app"
 if [[ -n "${CODEXLINK_INSTALL_TARGET:-}" ]]; then
@@ -45,7 +48,7 @@ validate_app() {
     [[ -s "$app/Contents/Resources/AppIcon.icns" && -s "$app/Contents/Resources/AppIcon.png" ]] || { echo "icon resource missing" >&2; return 1; }
     local exe="$app/Contents/MacOS/$EXECUTABLE_NAME"
     [[ "$(lipo -archs "$exe" | tr -d ' ')" == "arm64" ]] || { echo "architecture is not arm64-only" >&2; return 1; }
-    if [[ "$expected_version" == "$VERSION" ]]; then
+    if [[ "$expected_version" == "$VERSION" || "$expected_version" == "$ORIGINAL_VERSION" ]]; then
         vtool -show-build "$exe" | grep -Eq '^[[:space:]]*minos 13\.0$' || { echo "Mach-O minos is not 13.0" >&2; return 1; }
     else
         vtool -show-build "$exe" | grep -Eq '^[[:space:]]*minos [0-9]' || { echo "original Mach-O build metadata missing" >&2; return 1; }
