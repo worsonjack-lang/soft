@@ -5,7 +5,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 RECORDS="$ROOT/TestRecords/CodexLink-1.2.3-windows.1-build1"
 ZIP="$ROOT/Dist/CodexLink-1.2.3-windows.1-x64.zip"
 if [[ -e "$ZIP" ]]; then echo "refusing to overwrite $ZIP" >&2; exit 1; fi
-"$HERE/build.sh"
+bash "$HERE/build.sh"
 STAGE="$HERE/Build/package/CodexLink-1.2.3-windows.1-x64"
 rm -rf "$HERE/Build/package"
 mkdir -p "$STAGE"

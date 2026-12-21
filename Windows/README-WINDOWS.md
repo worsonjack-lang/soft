@@ -43,9 +43,9 @@ Codex Link 是本地 ChatGPT 桌面端连接助手。Windows 版沿用 macOS 1.2
 ```bash
 git clone https://github.com/worsonjack-lang/soft.git
 cd soft/Windows
-./test.sh       # 53项可移植回归，不启动真实 ChatGPT、不改代理
-./build.sh      # 测试 + publish 自包含 win-x64 单文件到 Build/win-x64/CodexLink.exe
-./package.sh    # 生成候选 ZIP 与 SHA256；拒绝覆盖既有 Dist 产物
+bash test.sh       # 53项可移植回归，不启动真实 ChatGPT、不改代理
+bash build.sh      # 测试 + publish 自包含 win-x64 单文件到 Build/win-x64/CodexLink.exe
+bash package.sh    # 生成候选 ZIP 与 SHA256；拒绝覆盖既有 Dist 产物
 ```
 
 若 SDK 不在 `PATH`，脚本会尝试隔离缓存位置，或者设置 `DOTNET=/path/to/dotnet`。测试记录保存在仓库根 `TestRecords/CodexLink-1.2.3-windows.1-build1/`（不提交到 Git）。Windows 开发者可在 PowerShell 使用 `dotnet run --project tests/CodexLink.Tests` 与 `dotnet publish src/CodexLink.Windows -c Release -r win-x64 --self-contained true -p:EnableWindowsTargeting=true`。
