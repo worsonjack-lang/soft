@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CodexLink.Core/CodexLink.Core.csproj" />
+    <Project Path="src/CodexLink.Windows/CodexLink.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CodexLink.Tests/CodexLink.Tests.csproj" />
+  </Folder>
+</Solution>

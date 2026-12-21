@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\CodexLink.Core\CodexLink.Core.csproj" />
+    <!-- Pure managed HTTP transport has no Win32/WinForms dependency; compile the same file
+         into the portable test host to exercise it against loopback fake proxies on macOS. -->
+    <Compile Include="..\..\src\CodexLink.Windows\WindowsConnectivityTransport.cs" Link="WindowsConnectivityTransport.cs" />
+  </ItemGroup>
+</Project>
