@@ -59,3 +59,7 @@ bash Scripts/build.sh
 4. 详细行为、限制和从源码构建见 [Windows 说明](Windows/README-WINDOWS.md)。
 
 Windows 源码已交叉编译并通过 53 项可移植回归（模型、代理/路径策略、诊断，以及真实回环假代理的 HTTP 传输）；详细的 Windows 驱动仍需真实 Windows 验收。此构建未做 Authenticode 签名，SmartScreen 可能提示未知发布者。
+
+## Codex 云端归档技能
+
+查询云端归档、确认并逐条删除会话。 [技能安装与使用](skills/codex-cloud-archive/README.md)
