@@ -1,0 +1,4 @@
+interface:
+  display_name: "管理 Codex 云端归档"
+  short_description: "核对云端归档会话的标题和编号，在你确认后按完整会话 ID 逐条删除"
+  default_prompt: "用 $codex-cloud-archive 查询已归档会话，列出标题和 ID 等我确认。"
